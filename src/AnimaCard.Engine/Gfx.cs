@@ -439,10 +439,35 @@ internal sealed class OverlayWindow : IDisposable
     public void SetLevel(bool bottom)
     {
         _atBottom = bottom;
+        ApplyZOrder();
+    }
+
+    /// <summary>
+    /// Mantiene el overlay detras de las ventanas si _atBottom=true, o en la banda TOPMOST pero
+    /// SIEMPRE justo detras de la barra de tareas (Shell_TrayWnd) para que nunca la tape.
+    /// </summary>
+    private void ApplyZOrder(uint extraFlags = 0)
+    {
         if (Hwnd == IntPtr.Zero) return;
 
-        Win32.SetWindowPos(Hwnd, bottom ? Win32.HWND_BOTTOM : Win32.HWND_TOPMOST, 0, 0, 0, 0,
-            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+        if (_atBottom)
+        {
+            Win32.SetWindowPos(Hwnd, Win32.HWND_BOTTOM, 0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | extraFlags);
+            return;
+        }
+
+        // 1) Asegurar que la ventana esta en la banda TOPMOST (encima de todas las ventanas normales)
+        Win32.SetWindowPos(Hwnd, Win32.HWND_TOPMOST, 0, 0, 0, 0,
+            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | extraFlags);
+
+        // 2) Colocarla justo DETRAS de la barra de tareas para que la barra siempre quede arriba
+        IntPtr taskbar = Win32.FindWindow("Shell_TrayWnd", null);
+        if (taskbar != IntPtr.Zero)
+        {
+            Win32.SetWindowPos(Hwnd, taskbar, 0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+        }
     }
 
     public void SetEditorMode(bool enabled)
@@ -478,10 +503,8 @@ internal sealed class OverlayWindow : IDisposable
             : style | passthroughFlags;
         Win32.SetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE, (IntPtr)updated);
 
-        // Reafirmar Z-order (HWND_TOPMOST) al entrar o salir de pantalla completa para que no queden detras
-        IntPtr zOrder = _atBottom ? Win32.HWND_BOTTOM : Win32.HWND_TOPMOST;
-        Win32.SetWindowPos(Hwnd, zOrder, 0, 0, 0, 0,
-            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
+        // Reafirmar Z-order (debajo de la barra de tareas) al entrar o salir de pantalla completa
+        ApplyZOrder(Win32.SWP_FRAMECHANGED);
 
         UpdateInputRegion();
         _hasPresentedOnce = false;
