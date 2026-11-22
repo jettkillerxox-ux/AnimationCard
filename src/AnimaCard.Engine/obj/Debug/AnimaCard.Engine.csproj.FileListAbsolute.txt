@@ -1,0 +1,16 @@
+C:\Users\charly\Desktop\AnimaCard\bin\Debug\AnimaCard.Engine.exe
+C:\Users\charly\Desktop\AnimaCard\bin\Debug\AnimaCard.Engine.deps.json
+C:\Users\charly\Desktop\AnimaCard\bin\Debug\AnimaCard.Engine.runtimeconfig.json
+C:\Users\charly\Desktop\AnimaCard\bin\Debug\AnimaCard.Engine.dll
+C:\Users\charly\Desktop\AnimaCard\bin\Debug\AnimaCard.Engine.pdb
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.csproj.AssemblyReference.cache
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.AssemblyInfoInputs.cache
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.AssemblyInfo.cs
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.csproj.CoreCompileInputs.cache
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCar.D5B69136.Up2Date
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.dll
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\refint\AnimaCard.Engine.dll
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.pdb
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\AnimaCard.Engine.genruntimeconfig.cache
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Engine\obj\Debug\ref\AnimaCard.Engine.dll

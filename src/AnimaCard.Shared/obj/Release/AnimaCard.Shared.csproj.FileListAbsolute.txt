@@ -1,0 +1,11 @@
+C:\Users\charly\Desktop\AnimaCard\bin\Release\AnimaCard.Shared.deps.json
+C:\Users\charly\Desktop\AnimaCard\bin\Release\AnimaCard.Shared.dll
+C:\Users\charly\Desktop\AnimaCard\bin\Release\AnimaCard.Shared.pdb
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\AnimaCard.Shared.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\AnimaCard.Shared.AssemblyInfoInputs.cache
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\AnimaCard.Shared.AssemblyInfo.cs
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\AnimaCard.Shared.csproj.CoreCompileInputs.cache
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\AnimaCard.Shared.dll
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\refint\AnimaCard.Shared.dll
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\AnimaCard.Shared.pdb
+C:\Users\charly\Desktop\AnimaCard\src\AnimaCard.Shared\obj\Release\ref\AnimaCard.Shared.dll

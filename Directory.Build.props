@@ -1,0 +1,11 @@
+<Project>
+
+  <!-- Los dos ejecutables se publican en la misma carpeta: el estudio lanza al
+       aplicador y la bandeja del aplicador lanza al estudio buscandose por nombre. -->
+  <PropertyGroup>
+    <OutputPath>$(MSBuildThisFileDirectory)bin\$(Configuration)\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+  </PropertyGroup>
+
+</Project>
