@@ -21,6 +21,7 @@ public static class IpcContract
     public const string SetEngineVisible = "setEngineVisible";
     public const string SetEditorMode = "setEditorMode";
     public const string SetOverlayLevel = "setOverlayLevel";
+    public const string SetTargetFps = "setTargetFps";
 
     // Aplicador -> Estudio (eventos, sin respuesta)
     public const string StateChanged = "stateChanged";

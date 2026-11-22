@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag de versión (ej. v0.0.1-beta)'
+        required: true
+        default: 'v0.0.1-beta'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolver versión
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $version = $tag.TrimStart('v')
+          $isPre = ($version -match '-')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Publicando $tag (version=$version, prerelease=$isPre)"
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore
+        run: dotnet restore AnimaCard.sln
+
+      - name: Publicar AnimaCard.Engine y AnimaCard.Studio (win-x64 self-contained)
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "dist\AnimaCard"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          dotnet publish src/AnimaCard.Engine/AnimaCard.Engine.csproj -c Release -r win-x64 --self-contained true -o $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          dotnet publish src/AnimaCard.Studio/AnimaCard.Studio.csproj -c Release -r win-x64 --self-contained true -o $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Limpiar símbolos PDB para reducir tamaño del paquete final
+          Get-ChildItem $stage -Filter "*.pdb" -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
+
+      - name: Empaquetar versión Portable (.zip)
+        shell: pwsh
+        run: |
+          $relDir = Join-Path $PWD "dist\release"
+          New-Item -ItemType Directory -Force -Path $relDir | Out-Null
+          $zipPath = Join-Path $relDir "AnimaCard-v${{ steps.ver.outputs.version }}-win-x64-portable.zip"
+          Compress-Archive -Path "dist\AnimaCard\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+      - name: Compilar Instalador de Windows (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" "/DSourceDir=$PWD\dist\AnimaCard" "installer\AnimaCard.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generar SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $relDir = Join-Path $PWD "dist\release"
+          $sums = Get-ChildItem $relDir -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $sums | Set-Content -Path (Join-Path $relDir "SHA256SUMS.txt") -Encoding utf8
+
+      - name: Publicar GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: AnimaCard ${{ steps.ver.outputs.tag }}
+          prerelease: ${{ steps.ver.outputs.prerelease == 'True' }}
+          generate_release_notes: true
+          body: |
+            ## AnimaCard ${{ steps.ver.outputs.tag }} (Windows 10 / 11 x64)
+
+            ### Descargas
+            - **Instalador (`*-win-x64-setup.exe`)**: instalación en un clic sin requerir permisos de administrador ni instalar .NET 9 aparte. Incluye opción de inicio automático con Windows.
+            - **Portable (`*-win-x64-portable.zip`)**: descomprime y ejecuta `AnimaCard.Studio.exe` directamente.
+
+            ### Novedades principales
+            - Interfaz moderna en **WPF .NET 9** con cristal acrílico oscuro y tarjetas adaptativas (Escritorio, Biblioteca y Tienda Workshop).
+            - Motor Direct3D 11 + DirectComposition con **SwapChain único por monitor**, `Present1` con `DirtyRectangles` y caché adaptativo.
+            - **Modo juego automático**: click-through total en juegos en pantalla completa (Valorant, CS:GO/CS2, etc.) sin interferir con el cursor.
+            - **Pausa automática** de animaciones cubiertas cuando están en el fondo.
+            - **Doble clic derecho** para abrir el menú contextual incluso con «Atravesar clics» o «Fijar».
+            - **Carpeta protegida con contraseña** (cifrado real **AES-256-GCM** + hash **PBKDF2-SHA256**) para ocultar animaciones descargadas.
+            - Opción de **Inicio automático con Windows**.
+          files: |
+            dist/release/*.exe
+            dist/release/*.zip
+            dist/release/SHA256SUMS.txt

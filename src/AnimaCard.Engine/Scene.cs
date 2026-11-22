@@ -83,9 +83,81 @@ internal sealed class AssetPlayback : IDisposable
 {
     public required string Key { get; init; }
     public required DecodedAsset Asset { get; init; }
-    public required IFrameSource Player { get; init; }
+    public IFrameSource Player { get; private set; }
     public long NextDueTicks { get; set; }
     public int Refs { get; set; }
+
+    /// <summary>Dimensiones actuales de los frames entregados (pueden ser de cache escalado o nativo).</summary>
+    public int FrameWidth { get; private set; }
+    public int FrameHeight { get; private set; }
+    public int ActiveCacheBucket { get; private set; }
+
+    private readonly object _playerGate = new();
+    private IFrameSource? _nativePlayer;
+
+    public AssetPlayback(IFrameSource initialPlayer, int width, int height)
+    {
+        Player = initialPlayer;
+        _nativePlayer = initialPlayer;
+        FrameWidth = width;
+        FrameHeight = height;
+    }
+
+    /// <summary>Cambia en caliente al cache escalado (mucho menor CPU/RAM/GPU sin perdida visual).</summary>
+    public void SwapToCache(CachedFrameSource cached, int bucket)
+    {
+        lock (_playerGate)
+        {
+            if (_stop.IsCancellationRequested) { cached.Dispose(); return; }
+            if (ActiveCacheBucket == bucket) { cached.Dispose(); return; }
+
+            var old = Player;
+            Player = cached;
+            FrameWidth = cached.Width;
+            FrameHeight = cached.Height;
+            ActiveCacheBucket = bucket;
+            _published = null;
+            ResetRamCache(cached.Width, cached.Height);
+
+            if (!ReferenceEquals(old, _nativePlayer)) old.Dispose();
+            // Liberar tambien el player nativo para recuperar su _canvas de varios MB inmediatamente
+            if (_nativePlayer is not null && !ReferenceEquals(_nativePlayer, cached))
+            {
+                _nativePlayer.Dispose();
+                _nativePlayer = null;
+            }
+        }
+        _ready.Reset();
+        if (_running) _bufferFree.Set();
+    }
+
+    /// <summary>Vuelve a la resolucion nativa si el usuario agrando mucho la animacion.</summary>
+    public void RestoreNative()
+    {
+        lock (_playerGate)
+        {
+            if (ActiveCacheBucket == 0 || _stop.IsCancellationRequested) return;
+            var old = Player;
+            _nativePlayer ??= Asset.CreatePlayer();
+            Player = _nativePlayer;
+            FrameWidth = Asset.Width;
+            FrameHeight = Asset.Height;
+            ActiveCacheBucket = 0;
+            _published = null;
+            ResetRamCache(Asset.Width, Asset.Height);
+            if (!ReferenceEquals(old, _nativePlayer)) old.Dispose();
+        }
+        _ready.Reset();
+        if (_running) _bufferFree.Set();
+    }
+
+    private void ResetRamCache(int w, int h)
+    {
+        long totalBytes = (long)w * h * 4 * Asset.FrameCount;
+        _fullyCached = false;
+        _cachedCount = 0;
+        _frameCache = totalBytes > 0 && totalBytes <= MaxCacheBytes ? new byte[Asset.FrameCount][] : null;
+    }
 
     /// <summary>
     /// Velocidad del archivo. El reloj es uno por archivo, asi que la velocidad va con el: cambiar
@@ -108,8 +180,29 @@ internal sealed class AssetPlayback : IDisposable
     public int ReadyIndex { get; private set; }
     public int FrameIndex => ReadyIndex;
 
+    // Cache en RAM solo para animaciones pequenas (<= 12 MB totales): tras la primera vuelta
+    // el hilo decodificador se detiene y pasan a consumir 0% CPU para siempre.
+    private const long MaxCacheBytes = 12L * 1024 * 1024;
+    private byte[]?[]? _frameCache;
+    private int _cachedCount;
+    private volatile bool _fullyCached;
+
     /// <summary>Hay un frame compuesto que el bucle de pintado aun no ha subido.</summary>
-    public bool HasReadyFrame => _ready.IsSet;
+    public bool HasReadyFrame => _fullyCached || _ready.IsSet;
+
+    /// <summary>Devuelve el frame listo (desde cache en RAM si ya esta completo, o del hilo decodificador).</summary>
+    public (byte[]? Pixels, int Index, int Width, int Height) GetReadySnapshot()
+    {
+        lock (_playerGate)
+        {
+            if (_fullyCached && _frameCache is not null)
+                return (_frameCache[_nextIndex], _nextIndex, FrameWidth, FrameHeight);
+            return (ReadyFrame, ReadyIndex, ReadyWidth, ReadyHeight);
+        }
+    }
+
+    private int ReadyWidth;
+    private int ReadyHeight;
 
     /// <summary>Lo que tardo en componerse el ultimo frame (solo para el resumen del log).</summary>
     public double ComposeMs { get; private set; }
@@ -140,6 +233,10 @@ internal sealed class AssetPlayback : IDisposable
     {
         if (!Asset.Animated || _thread is not null || Asset.FrameCount == 0) return;
 
+        long totalBytes = (long)Asset.Width * Asset.Height * 4 * Asset.FrameCount;
+        if (totalBytes > 0 && totalBytes <= MaxCacheBytes)
+            _frameCache = new byte[Asset.FrameCount][];
+
         _running = true;
         _thread = new Thread(DecodeLoop)
         {
@@ -166,10 +263,16 @@ internal sealed class AssetPlayback : IDisposable
 
             int index = _nextIndex;
             byte[] frame;
+            int fw, fh;
             try
             {
                 long started = Stopwatch.GetTimestamp();
-                frame = Player.GetFrame(index);
+                lock (_playerGate)
+                {
+                    frame = Player.GetFrame(index);
+                    fw = FrameWidth;
+                    fh = FrameHeight;
+                }
                 ComposeMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             }
             catch (Exception ex)
@@ -180,12 +283,43 @@ internal sealed class AssetPlayback : IDisposable
 
             if (_stop.IsCancellationRequested) return;
 
-            if (_published is null || _published.Length < frame.Length) _published = new byte[frame.Length];
-            Buffer.BlockCopy(frame, 0, _published, 0, frame.Length);
+            lock (_playerGate)
+            {
+                if (fw != FrameWidth || fh != FrameHeight) continue; // cambio de cache en vuelo
 
-            ReadyFrame = _published;
-            ReadyIndex = index;
-            _ready.Set();
+                if (_frameCache is not null)
+                {
+                    if (_frameCache[index] is null)
+                    {
+                        var copy = new byte[frame.Length];
+                        Buffer.BlockCopy(frame, 0, copy, 0, frame.Length);
+                        _frameCache[index] = copy;
+                        _cachedCount++;
+                    }
+                    ReadyFrame = _frameCache[index];
+                    ReadyIndex = index;
+                    ReadyWidth = fw;
+                    ReadyHeight = fh;
+                    _ready.Set();
+
+                    if (_cachedCount >= _frameCache.Length)
+                    {
+                        _fullyCached = true;
+                        ComposeMs = 0;
+                        Log.Write(AppPaths.LogFile, $"cache RAM completa (0% CPU): {System.IO.Path.GetFileName(Key)} ({_cachedCount} frames {fw}x{fh})");
+                    }
+                    continue;
+                }
+
+                if (_published is null || _published.Length != frame.Length) _published = new byte[frame.Length];
+                Buffer.BlockCopy(frame, 0, _published, 0, frame.Length);
+
+                ReadyFrame = _published;
+                ReadyIndex = index;
+                ReadyWidth = fw;
+                ReadyHeight = fh;
+                _ready.Set();
+            }
         }
     }
 
@@ -193,6 +327,7 @@ internal sealed class AssetPlayback : IDisposable
     public void ReleaseFrame(int nextIndex)
     {
         _nextIndex = Asset.FrameCount > 0 ? ((nextIndex % Asset.FrameCount) + Asset.FrameCount) % Asset.FrameCount : 0;
+        if (_fullyCached) return;
         _ready.Reset();
         if (_running) _bufferFree.Set();
     }
@@ -258,11 +393,11 @@ internal sealed class SceneManager
 
         // Los frames no se guardan: la animacion ocupa su lienzo y se decodifica al mostrarla.
         var asset = AssetLoader.Load(key);
-        var playback = new AssetPlayback
+        var player = asset.CreatePlayer();
+        var playback = new AssetPlayback(player, asset.Width, asset.Height)
         {
             Key = key,
             Asset = asset,
-            Player = asset.CreatePlayer(),
             Refs = 1,
             NextDueTicks = Environment.TickCount64,
         };
@@ -322,17 +457,28 @@ internal sealed class SceneManager
     public bool IsInteractive(LayerRuntime layer) =>
         layer.Visible && !layer.Locked && !layer.ClickThrough;
 
-    /// <summary>Capa superior bajo el punto que puede recibir clics.</summary>
+    /// <summary>Capa superior bajo el punto que puede recibir clics (excluye fijadas y click-through).</summary>
     public LayerRuntime? HitTest(double x, double y)
     {
-        lock (_gate)
+        var snap = _cachedSnapshot;
+        for (int i = snap.Length - 1; i >= 0; i--)
         {
-            for (int i = _layers.Count - 1; i >= 0; i--)
-            {
-                var layer = _layers.OrderBy(l => l.Z).ElementAt(i);
-                if (!IsInteractive(layer)) continue;
-                if (layer.HitTest(x, y)) return layer;
-            }
+            var layer = snap[i];
+            if (!IsInteractive(layer)) continue;
+            if (layer.HitTest(x, y)) return layer;
+        }
+        return null;
+    }
+
+    /// <summary>Capa superior visible bajo el punto, incluyendo fijadas y click-through (para doble clic derecho).</summary>
+    public LayerRuntime? HitTestAny(double x, double y)
+    {
+        var snap = _cachedSnapshot;
+        for (int i = snap.Length - 1; i >= 0; i--)
+        {
+            var layer = snap[i];
+            if (!layer.Visible) continue;
+            if (layer.HitTest(x, y)) return layer;
         }
         return null;
     }
@@ -362,8 +508,6 @@ internal sealed class SceneManager
             _layers.Add(layer);
             RebuildSnapshotLocked();
         }
-
-        CompactMemory();
 
         Log.Write(AppPaths.LogFile, $"applyAsset {id} {System.IO.Path.GetFileName(path)}");
         Changed?.Invoke();

@@ -41,6 +41,7 @@ public static class AppPaths
     }
 
     public static string LayersFile => System.IO.Path.Combine(DataDir, "layers.json");
+    public static string SettingsFile => System.IO.Path.Combine(DataDir, "settings.json");
     public static string LibraryFile => System.IO.Path.Combine(DataDir, "library.json");
     public static string LogFile => System.IO.Path.Combine(DataDir, "engine.log");
     public static string StudioLogFile => System.IO.Path.Combine(DataDir, "studio.log");
@@ -82,6 +83,16 @@ public static class AppPaths
         get
         {
             var dir = System.IO.Path.Combine(LocalDir, "workshop");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+    }
+
+    public static string AnimCacheDir
+    {
+        get
+        {
+            var dir = System.IO.Path.Combine(LocalDir, "cache");
             Directory.CreateDirectory(dir);
             return dir;
         }

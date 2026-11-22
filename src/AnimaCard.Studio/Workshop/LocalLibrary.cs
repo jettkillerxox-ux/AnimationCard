@@ -14,6 +14,7 @@ internal sealed class LibraryEntry
     public string PreviewUrl { get; set; } = "";
     public long FileSize { get; set; }
     public long AddedAt { get; set; }
+    public bool Hidden { get; set; }
 
     public string SizeText => FileSize <= 0
         ? "?"
@@ -27,6 +28,50 @@ internal sealed class LibraryEntry
 /// <summary>Biblioteca local persistida en %APPDATA%\AnimaCard\library.json.</summary>
 internal sealed class LocalLibrary
 {
+    private static readonly string[] AssetExtensions =
+        { ".gif", ".apng", ".webp", ".png", ".jpg", ".jpeg", ".bmp" };
+
+    /// <summary>
+    /// Lista todas las animaciones/imágenes contenidas en la carpeta de un paquete descargado
+    /// (por ejemplo paquetes como ZZZ1 que incluyen múltiples animaciones), ordenadas por formato y tamaño.
+    /// </summary>
+    public static IReadOnlyList<string> ListAssets(string? folder, string? fallbackAsset = null)
+    {
+        var results = new List<string>();
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder))
+            {
+                results.AddRange(Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+                    .Where(path => AssetExtensions.Contains(Path.GetExtension(path).ToLowerInvariant()))
+                    .Select(path => (Path: path, Size: SafeFileSize(path)))
+                    .Where(item => item.Size > 0)
+                    .OrderByDescending(item => FormatRank(item.Path))
+                    .ThenByDescending(item => item.Size)
+                    .Select(item => item.Path));
+            }
+        }
+        catch { }
+
+        if (results.Count == 0 && !string.IsNullOrWhiteSpace(fallbackAsset) && File.Exists(fallbackAsset))
+            results.Add(fallbackAsset);
+
+        return results;
+    }
+
+    private static long SafeFileSize(string path)
+    {
+        try { return new FileInfo(path).Length; }
+        catch { return 0; }
+    }
+
+    private static int FormatRank(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".apng" or ".gif" => 3,
+        ".webp" or ".png" => 2,
+        _ => 1,
+    };
+
     private readonly List<LibraryEntry> _entries = new();
     private readonly object _gate = new();
 
@@ -51,10 +96,34 @@ internal sealed class LocalLibrary
     {
         lock (_gate)
         {
-            _entries.RemoveAll(existing => existing.Id == entry.Id);
+            var existing = _entries.FirstOrDefault(e => e.Id == entry.Id);
+            if (existing is not null)
+            {
+                entry.Hidden = existing.Hidden;
+                _entries.Remove(existing);
+            }
             _entries.Add(entry);
             Save();
         }
+    }
+
+    public bool SetHidden(string id, bool hidden, string? newFolder = null, string? newAssetPath = null)
+    {
+        lock (_gate)
+        {
+            var entry = _entries.FirstOrDefault(e => e.Id == id);
+            if (entry is null) return false;
+            entry.Hidden = hidden;
+            if (newFolder is not null) entry.Folder = newFolder;
+            if (newAssetPath is not null) entry.AssetPath = newAssetPath;
+            Save();
+            return true;
+        }
+    }
+
+    public int HiddenCount()
+    {
+        lock (_gate) return _entries.Count(e => e.Hidden);
     }
 
     /// <summary>Quita de la biblioteca y, si se pide, borra la carpeta descargada.</summary>

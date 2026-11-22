@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DirectComposition;
@@ -9,12 +12,57 @@ using AnimaCard.Shared;
 namespace AnimaCard.Engine;
 
 /// <summary>
-/// Un unico dispositivo D3D11 + un unico dispositivo DirectComposition para toda la app.
-/// N dispositivos = N contextos = VRAM y CPU multiplicados (plan §1).
+/// Un unico dispositivo D3D11 + DirectComposition + pipeline 2D de sprites.
+/// Cada monitor usa un unico IDXGISwapChain1 (CreateSwapChainForComposition): dwm.exe solo compone
+/// 1 superficie por monitor en vez de N superficies gigantes independientes.
 /// </summary>
 internal sealed class GfxDevice : IDisposable
 {
+    private const string SpriteHlsl = """
+        cbuffer SpriteCB : register(b0)
+        {
+            float4 rectNDC; // (x0, y0, x1, y1) en NDC
+            float4 tint;    // (opacity, opacity, opacity, opacity) premultiplicado
+        };
+        struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        VSOut VS(uint id : SV_VertexID)
+        {
+            float2 uvs[4] = { float2(0,0), float2(1,0), float2(0,1), float2(1,1) };
+            float2 uv = uvs[id];
+            VSOut o;
+            o.pos = float4(lerp(rectNDC.x, rectNDC.z, uv.x), lerp(rectNDC.y, rectNDC.w, uv.y), 0.0, 1.0);
+            o.uv = uv;
+            return o;
+        }
+        Texture2D tex : register(t0);
+        SamplerState samp : register(s0);
+        float4 PS(VSOut i) : SV_TARGET
+        {
+            return tex.Sample(samp, i.uv) * tint;
+        }
+        """;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SpriteCB
+    {
+        public Vector4 RectNdc;
+        public Vector4 Tint;
+    }
+
+    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.StdCall)]
+    private static extern int D3DCompile(
+        IntPtr srcData, nuint srcDataSize, IntPtr sourceName, IntPtr defines, IntPtr include,
+        [MarshalAs(UnmanagedType.LPStr)] string entryPoint,
+        [MarshalAs(UnmanagedType.LPStr)] string target,
+        uint flags1, uint flags2, out IntPtr code, out IntPtr errorMsgs);
+
     private readonly IDXGIDevice3? _dxgiDevice3;
+    private readonly ID3D11VertexShader _vs;
+    private readonly ID3D11PixelShader _ps;
+    private readonly ID3D11BlendState _blend;
+    private readonly ID3D11SamplerState _sampler;
+    private readonly ID3D11RasterizerState _raster;
+    private readonly ID3D11Buffer _cb;
 
     public ID3D11Device Device { get; }
     public ID3D11DeviceContext Context { get; }
@@ -33,16 +81,168 @@ internal sealed class GfxDevice : IDisposable
         _dxgiDevice3 = Device.QueryInterfaceOrNull<IDXGIDevice3>();
         Factory = DXGI.CreateDXGIFactory2<IDXGIFactory2>(false);
         Composition = DComp.DCompositionCreateDevice2<IDCompositionDevice>(dxgiDevice);
+
+        var vsBytecode = CompileShader(SpriteHlsl, "VS", "vs_4_0");
+        var psBytecode = CompileShader(SpriteHlsl, "PS", "ps_4_0");
+        _vs = Device.CreateVertexShader(vsBytecode);
+        _ps = Device.CreatePixelShader(psBytecode);
+
+        // Mezcla alfa premultiplicada (SourceOver): Out = Src + Dst * (1 - SrcA)
+        var blendDesc = new BlendDescription();
+        blendDesc.RenderTarget[0] = new RenderTargetBlendDescription
+        {
+            BlendEnable = true,
+            SourceBlend = Blend.One,
+            DestinationBlend = Blend.InverseSourceAlpha,
+            BlendOperation = BlendOperation.Add,
+            SourceBlendAlpha = Blend.One,
+            DestinationBlendAlpha = Blend.InverseSourceAlpha,
+            BlendOperationAlpha = BlendOperation.Add,
+            RenderTargetWriteMask = ColorWriteEnable.All,
+        };
+        _blend = Device.CreateBlendState(blendDesc);
+
+        _sampler = Device.CreateSamplerState(new SamplerDescription
+        {
+            Filter = Filter.MinMagMipLinear,
+            AddressU = TextureAddressMode.Clamp,
+            AddressV = TextureAddressMode.Clamp,
+            AddressW = TextureAddressMode.Clamp,
+            MaxLOD = float.MaxValue,
+        });
+
+        _raster = Device.CreateRasterizerState(new RasterizerDescription
+        {
+            FillMode = FillMode.Solid,
+            CullMode = CullMode.None,
+            DepthClipEnable = false,
+        });
+
+        _cb = Device.CreateBuffer(new BufferDescription
+        {
+            ByteWidth = 32,
+            Usage = ResourceUsage.Dynamic,
+            BindFlags = BindFlags.ConstantBuffer,
+            CPUAccessFlags = CpuAccessFlags.Write,
+        });
     }
 
-    /// <summary>
-    /// Envia los cambios a DWM y espera a que el commit anterior termine. Sin esta sincronizacion,
-    /// UpdateSubresource acumula cientos de megas en buffers staging del driver D3D11.
-    /// </summary>
-    public void CommitAndWait()
+    private static unsafe byte[] CompileShader(string hlsl, string entry, string target)
     {
-        Composition.Commit();
-        Composition.WaitForCommitCompletion();
+        var bytes = Encoding.UTF8.GetBytes(hlsl);
+        fixed (byte* pSrc = bytes)
+        {
+            int hr = D3DCompile((IntPtr)pSrc, (nuint)bytes.Length, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                entry, target, 1 << 15 /* OptimizationLevel3 */, 0, out IntPtr blob, out IntPtr err);
+            if (err != IntPtr.Zero) ReleaseCom(err);
+            if (hr < 0 || blob == IntPtr.Zero)
+                throw new InvalidOperationException($"D3DCompile({entry}) fallo: 0x{hr:X8}");
+
+            try
+            {
+                var vtable = *(IntPtr**)blob;
+                var getPtr = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)vtable[3];
+                var getSize = (delegate* unmanaged[Stdcall]<IntPtr, nuint>)vtable[4];
+                IntPtr ptr = getPtr(blob);
+                int len = (int)getSize(blob);
+                var result = new byte[len];
+                Marshal.Copy(ptr, result, 0, len);
+                return result;
+            }
+            finally
+            {
+                ReleaseCom(blob);
+            }
+        }
+    }
+
+    private static unsafe void ReleaseCom(IntPtr ptr)
+    {
+        var vtable = *(IntPtr**)ptr;
+        var release = (delegate* unmanaged[Stdcall]<IntPtr, uint>)vtable[2];
+        release(ptr);
+    }
+
+    /// <summary>Crea una textura dinamica + SRV del tamano exacto de los frames del asset.</summary>
+    public (ID3D11Texture2D Texture, ID3D11ShaderResourceView Srv) CreateSpriteTexture(int width, int height)
+    {
+        var tex = Device.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)width,
+            Height = (uint)height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Dynamic,
+            BindFlags = BindFlags.ShaderResource,
+            CPUAccessFlags = CpuAccessFlags.Write,
+        });
+        var srv = Device.CreateShaderResourceView(tex);
+        return (tex, srv);
+    }
+
+    /// <summary>Sube pixeles BGRA directo a la textura SRV (1 sola copia, sin BeginDraw/EndDraw de DComp).</summary>
+    public unsafe void UploadToTexture(ID3D11Texture2D texture, byte[] pixels, int width, int height)
+    {
+        var mapped = Context.Map(texture, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            int srcRowBytes = width * 4;
+            int dstPitch = (int)mapped.RowPitch;
+            fixed (byte* pSrc = pixels)
+            {
+                byte* dstBase = (byte*)mapped.DataPointer;
+                if (dstPitch == srcRowBytes)
+                {
+                    long total = (long)srcRowBytes * height;
+                    Buffer.MemoryCopy(pSrc, dstBase, total, total);
+                }
+                else
+                {
+                    for (int y = 0; y < height; y++)
+                        Buffer.MemoryCopy(pSrc + (long)y * srcRowBytes, dstBase + (long)y * dstPitch, dstPitch, srcRowBytes);
+                }
+            }
+        }
+        finally
+        {
+            Context.Unmap(texture, 0);
+        }
+    }
+
+    public void BeginFrame(ID3D11RenderTargetView rtv, int width, int height)
+    {
+        Context.OMSetRenderTargets(rtv);
+        Context.ClearRenderTargetView(rtv, new Color4(0f, 0f, 0f, 0f));
+        Context.RSSetViewport(new Viewport(0, 0, width, height));
+        Context.RSSetState(_raster);
+        Context.OMSetBlendState(_blend);
+        Context.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
+        Context.IASetInputLayout(null);
+        Context.VSSetShader(_vs);
+        Context.PSSetShader(_ps);
+        Context.VSSetConstantBuffer(0, _cb);
+        Context.PSSetConstantBuffer(0, _cb);
+        Context.PSSetSampler(0, _sampler);
+    }
+
+    public unsafe void DrawSprite(ID3D11ShaderResourceView srv, float x0, float y0, float x1, float y1, float opacity)
+    {
+        var mapped = Context.Map(_cb, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            var data = (SpriteCB*)mapped.DataPointer;
+            data->RectNdc = new Vector4(x0, y0, x1, y1);
+            data->Tint = new Vector4(opacity, opacity, opacity, opacity);
+        }
+        finally
+        {
+            Context.Unmap(_cb, 0);
+        }
+
+        Context.PSSetShaderResource(0, srv);
+        Context.Draw(4, 0);
     }
 
     /// <summary>Pide al driver DXGI liberar buffers temporales no usados (al pausar o quitar capas).</summary>
@@ -58,6 +258,12 @@ internal sealed class GfxDevice : IDisposable
 
     public void Dispose()
     {
+        _cb.Dispose();
+        _raster.Dispose();
+        _sampler.Dispose();
+        _blend.Dispose();
+        _ps.Dispose();
+        _vs.Dispose();
         Composition.Dispose();
         Factory.Dispose();
         _dxgiDevice3?.Dispose();
@@ -66,40 +272,34 @@ internal sealed class GfxDevice : IDisposable
     }
 }
 
-/// <summary>Superficie DComp compartida entre todas las capas que muestran el mismo archivo.</summary>
-internal sealed class SharedSurface : IDisposable
+/// <summary>Textura GPU compartida por todas las capas que muestran el mismo archivo en un monitor.</summary>
+internal sealed class GpuTexture : IDisposable
 {
-    public required IDCompositionSurface Surface { get; init; }
+    public ID3D11Texture2D Texture { get; set; }
+    public ID3D11ShaderResourceView Srv { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
     public int LastUploadedFrame { get; set; } = -1;
     public int Refs { get; set; }
 
-    public void Dispose() => Surface.Dispose();
-}
-
-/// <summary>Una capa viva: un visual DComp que apunta a la superficie compartida de su asset.</summary>
-internal sealed class LayerView : IDisposable
-{
-    public required LayerRuntime Layer { get; init; }
-    public required IDCompositionVisual Visual { get; init; }
-    public required SharedSurface SharedSurface { get; init; }
-    public required IDCompositionEffectGroup Effect { get; init; }
-    public bool Attached { get; set; }
-    public double AppliedScale { get; set; } = double.NaN;
-    public double AppliedOpacity { get; set; } = double.NaN;
-    public double AppliedX { get; set; } = double.NaN;
-    public double AppliedY { get; set; } = double.NaN;
+    public GpuTexture(ID3D11Texture2D texture, ID3D11ShaderResourceView srv, int width, int height)
+    {
+        Texture = texture;
+        Srv = srv;
+        Width = width;
+        Height = height;
+    }
 
     public void Dispose()
     {
-        Effect.Dispose();
-        Visual.Dispose();
+        Srv.Dispose();
+        Texture.Dispose();
     }
 }
 
 /// <summary>
-/// Ventana overlay por monitor (nunca una por capa) con arbol DirectComposition.
-/// WS_EX_NOREDIRECTIONBITMAP: todo el contenido viene de visuales de composicion.
-/// En modo edicion deja de ser transparente al raton sobre las capas manipulables.
+/// Ventana overlay por monitor con UN UNICO IDXGISwapChain1 conectado a DirectComposition:
+/// dwm.exe solo compone 1 superficie por monitor en vez de N capas independientes.
 /// </summary>
 internal sealed class OverlayWindow : IDisposable
 {
@@ -113,8 +313,6 @@ internal sealed class OverlayWindow : IDisposable
     private const int CmdOpen = 8;
     private const int CmdExitEditor = 9;
 
-    // La clase de ventana se registra una sola vez por proceso: su wndproc debe ser estatico y
-    // vivir siempre, o al recrear los overlays Windows llama a un delegate recolectado (crash).
     private static readonly Win32.WndProcDelegate ClassProc = StaticOverlayProc;
     private static readonly Dictionary<IntPtr, OverlayWindow> Live = new();
 
@@ -128,40 +326,44 @@ internal sealed class OverlayWindow : IDisposable
     }
 
     private readonly GfxDevice _gfx;
-    private readonly Dictionary<string, LayerView> _views = new();
-    private readonly Dictionary<AssetPlayback, SharedSurface> _surfaces = new();
+    private readonly Dictionary<AssetPlayback, GpuTexture> _textures = new();
     private IDCompositionTarget? _target;
     private IDCompositionVisual? _root;
+    private IDXGISwapChain1? _swapChain;
+    private ID3D11RenderTargetView? _rtv;
+    private int _width;
+    private int _height;
+    private int _activeLayerCount;
+    private bool _hasPresentedOnce;
+    private readonly List<Vortice.RawRect> _prevDirtyRects = new();
+    private readonly List<Vortice.RawRect> _currDirtyRects = new();
 
     private LayerRuntime? _dragLayer;
     private bool _resizing;
     private Win32.POINT _dragStart;
     private double _dragStartX, _dragStartY, _dragStartScale;
-    private bool _atBottom = true;
+    private bool _atBottom = false;
+    private bool _gamePassthrough;
     private long _lastInteraction = Environment.TickCount64;
+    private long _lastMenuOpenedTicks;
+
+    public const uint WM_APP_SHOW_MENU = Win32.WM_APP + 20;
+    public const uint WM_APP_GAME_PASSTHROUGH = Win32.WM_APP + 22;
 
     public IntPtr Hwnd { get; private set; }
     /// <summary>Area de trabajo del monitor (excluye la barra de tareas).</summary>
     public Win32.RECT Bounds { get; private set; }
-    /// <summary>Area total del monitor (incluye la barra de tareas, solo para asignar capas a este monitor).</summary>
+    /// <summary>Area total del monitor (para asignar capas cercanas al borde inferior).</summary>
     public Win32.RECT MonitorBounds { get; private set; }
     public string DeviceName { get; private set; } = "";
     public bool EditorMode { get; private set; }
     public bool AtBottom => _atBottom;
-
-    /// <summary>Ultimo movimiento o clic sobre una capa; sirve para cerrar el modo edicion solo.</summary>
+    public bool HasActiveLayers => _activeLayerCount > 0;
     public long LastInteractionTicks => _lastInteraction;
 
-    /// <summary>Escena compartida: en modo edicion el raton mueve y redimensiona capas.</summary>
     public SceneManager? Scene { get; set; }
-
-    /// <summary>Se llama al terminar una edicion con raton (guardar + avisar a la interfaz).</summary>
     public Action? LayersEdited { get; set; }
-
-    /// <summary>Abrir la interfaz desde el menu de doble clic.</summary>
     public Action? OpenInterface { get; set; }
-
-    /// <summary>Salir del modo edicion desde el menu de doble clic.</summary>
     public Action? ExitEditorMode { get; set; }
 
     public OverlayWindow(GfxDevice gfx) => _gfx = gfx;
@@ -177,48 +379,63 @@ internal sealed class OverlayWindow : IDisposable
         Bounds = workBounds;
         MonitorBounds = monitorBounds;
         DeviceName = device;
+        _width = Math.Max(1, workBounds.Right - workBounds.Left);
+        _height = Math.Max(1, workBounds.Bottom - workBounds.Top);
 
         var wc = new Win32.WNDCLASSEX
         {
-            cbSize = System.Runtime.InteropServices.Marshal.SizeOf<Win32.WNDCLASSEX>(),
+            cbSize = Marshal.SizeOf<Win32.WNDCLASSEX>(),
             style = Win32.CS_DBLCLKS,
-            lpfnWndProc = System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(ClassProc),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(ClassProc),
             hInstance = hInstance,
             hCursor = Win32.LoadCursor(IntPtr.Zero, Win32.IDC_ARROW),
             lpszClassName = ClassName,
         };
-        Win32.RegisterClassEx(ref wc); // idempotente: falla si ya existe, es lo esperado
+        Win32.RegisterClassEx(ref wc);
 
         int exStyle = Win32.WS_EX_NOREDIRECTIONBITMAP | Win32.WS_EX_TRANSPARENT
                     | Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TOOLWINDOW;
 
-        // La ventana ocupa solo rcWork (sin la barra de tareas): asi Windows nunca la trata como
-        // pantalla completa ni baja la barra de tareas, y cualquier animacion queda recortada antes de taparla.
         Hwnd = Win32.CreateWindowEx(exStyle, ClassName, "AnimaCard Overlay", Win32.WS_POPUP,
-            workBounds.Left, workBounds.Top, workBounds.Right - workBounds.Left, workBounds.Bottom - workBounds.Top,
+            workBounds.Left, workBounds.Top, _width, _height,
             IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
 
         if (Hwnd == IntPtr.Zero)
-            throw new InvalidOperationException($"CreateWindowEx fallo (error {System.Runtime.InteropServices.Marshal.GetLastWin32Error()})");
+            throw new InvalidOperationException($"CreateWindowEx fallo (error {Marshal.GetLastWin32Error()})");
 
         lock (Live) Live[Hwnd] = this;
+
+        // Un unico SwapChain de composicion para todo el monitor: dwm.exe solo compone 1 superficie.
+        var scDesc = new SwapChainDescription1
+        {
+            Width = (uint)_width,
+            Height = (uint)_height,
+            Format = Format.B8G8R8A8_UNorm,
+            Stereo = false,
+            SampleDescription = new SampleDescription(1, 0),
+            BufferUsage = Usage.RenderTargetOutput,
+            BufferCount = 2,
+            Scaling = Scaling.Stretch,
+            SwapEffect = SwapEffect.FlipSequential,
+            AlphaMode = AlphaMode.Premultiplied,
+        };
+        _swapChain = _gfx.Factory.CreateSwapChainForComposition(_gfx.Device, scDesc);
+        using (var backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0))
+            _rtv = _gfx.Device.CreateRenderTargetView(backBuffer);
 
         _gfx.Composition.CreateTargetForHwnd(Hwnd, true, out IDCompositionTarget target).CheckError();
         _target = target;
         _gfx.Composition.CreateVisual(out IDCompositionVisual root).CheckError();
         _root = root;
+        _root.SetContent(_swapChain);
         _target.SetRoot(_root);
+        _gfx.Composition.Commit();
 
         Win32.ShowWindow(Hwnd, 4 /* SW_SHOWNOACTIVATE */);
-        Win32.SetWindowPos(Hwnd, IntPtr.Zero, workBounds.Left, workBounds.Top,
-            workBounds.Right - workBounds.Left, workBounds.Bottom - workBounds.Top,
+        Win32.SetWindowPos(Hwnd, IntPtr.Zero, workBounds.Left, workBounds.Top, _width, _height,
             Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
     }
 
-    /// <summary>
-    /// Nivel de las animaciones: "fondo" las deja por debajo de las demas ventanas
-    /// (no tapan nada) y "encima" las pone delante de todo.
-    /// </summary>
     public void SetLevel(bool bottom)
     {
         _atBottom = bottom;
@@ -228,43 +445,78 @@ internal sealed class OverlayWindow : IDisposable
             Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
     }
 
-    /// <summary>
-    /// Modo edicion: el overlay acepta clics SOLO dentro de los rectangulos de las capas.
-    /// La region de ventana recorta literalmente esas zonas, asi que los clics de fuera
-    /// van a la ventana que haya debajo y nada se queda bloqueado.
-    /// </summary>
     public void SetEditorMode(bool enabled)
     {
         EditorMode = enabled;
         _lastInteraction = Environment.TickCount64;
-        if (Hwnd == IntPtr.Zero) return;
-
-        long style = Win32.GetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE).ToInt64();
-        long updated = enabled
-            ? style & ~(long)Win32.WS_EX_TRANSPARENT
-            : style | Win32.WS_EX_TRANSPARENT;
-        Win32.SetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE, (IntPtr)updated);
-        Win32.SetWindowPos(Hwnd, IntPtr.Zero, 0, 0, 0, 0,
-            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
-
-        UpdateInputRegion();
+        ApplyMouseInteractivity();
     }
 
-    /// <summary>Region de entrada = union de las capas editables (con un margen para agarrar).</summary>
+    /// <summary>
+    /// En juegos a pantalla completa (Valorant, CS:GO, etc.) fuerza click-through total para que el
+    /// juego nunca detecte la ventana overlay ni pierda el cursor. Seguro de llamar desde TickLoop.
+    /// </summary>
+    public void SetGamePassthrough(bool active)
+    {
+        if (_gamePassthrough == active) return;
+        _gamePassthrough = active;
+        if (Hwnd != IntPtr.Zero)
+            Win32.PostMessage(Hwnd, WM_APP_GAME_PASSTHROUGH, active ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
+    }
+
+    private void ApplyMouseInteractivity()
+    {
+        if (Hwnd == IntPtr.Zero) return;
+
+        bool acceptMouse = EditorMode && !_gamePassthrough;
+        long style = Win32.GetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE).ToInt64();
+        // WS_EX_LAYERED | WS_EX_TRANSPARENT garantiza click-through real en todo el monitor sin
+        // recortar las visuales de DirectComposition (a diferencia de SetWindowRgn(0,0,0,0)).
+        long passthroughFlags = Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT;
+        long updated = acceptMouse
+            ? style & ~passthroughFlags
+            : style | passthroughFlags;
+        Win32.SetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE, (IntPtr)updated);
+
+        // Reafirmar Z-order (HWND_TOPMOST) al entrar o salir de pantalla completa para que no queden detras
+        IntPtr zOrder = _atBottom ? Win32.HWND_BOTTOM : Win32.HWND_TOPMOST;
+        Win32.SetWindowPos(Hwnd, zOrder, 0, 0, 0, 0,
+            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
+
+        UpdateInputRegion();
+        _hasPresentedOnce = false;
+    }
+
     private void UpdateInputRegion()
     {
         if (Hwnd == IntPtr.Zero) return;
 
-        if (!EditorMode || Scene is null)
+        if (!EditorMode || _gamePassthrough || Scene is null)
         {
+            // Con WS_EX_LAYERED | WS_EX_TRANSPARENT activo, IntPtr.Zero deja todas las animaciones
+            // 100% visibles y 100% click-through en toda la pantalla.
             Win32.SetWindowRgn(Hwnd, IntPtr.Zero, true);
             return;
         }
 
         const int pad = 14;
-        var layers = Scene.Snapshot().Where(l => l.Visible && Contains(l.CenterX, l.CenterY)).ToList();
+        // Solo las capas interactivas (sin ClickThrough ni Locked) reciben clics izquierdos;
+        // el resto de la pantalla atraviesa los clics limpiamente a las ventanas de atras.
+        var layers = Scene.Snapshot().Where(l => Scene.IsInteractive(l) && Contains(l.CenterX, l.CenterY)).ToList();
 
-        IntPtr combined = Win32.CreateRectRgn(0, 0, 0, 0); // region vacia: nada recibe clics
+        // Si ninguna capa es interactiva (todas con Fijar o Atravesar clics), usar WS_EX_LAYERED | WS_EX_TRANSPARENT
+        // con region nula para que sigan 100% visibles sin recortarse en Windows 11.
+        if (layers.Count == 0)
+        {
+            long st = Win32.GetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE).ToInt64();
+            long pt = st | Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT;
+            if (pt != st)
+                Win32.SetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE, (IntPtr)pt);
+            Win32.SetWindowRgn(Hwnd, IntPtr.Zero, true);
+            return;
+        }
+
+        IntPtr combined = Win32.CreateRectRgn(0, 0, 0, 0);
         foreach (var layer in layers)
         {
             var (left, top, right, bottom) = layer.RectOnScreen;
@@ -277,7 +529,6 @@ internal sealed class OverlayWindow : IDisposable
             Win32.DeleteObject(part);
         }
 
-        // SetWindowRgn toma posesion de la region: no se libera aqui.
         Win32.SetWindowRgn(Hwnd, combined, true);
     }
 
@@ -290,7 +541,7 @@ internal sealed class OverlayWindow : IDisposable
                 break;
 
             case Win32.WM_NCHITTEST:
-                if (!EditorMode || Scene is null) return new IntPtr(Win32.HTTRANSPARENT);
+                if (!EditorMode || _gamePassthrough || Scene is null) return new IntPtr(Win32.HTTRANSPARENT);
                 Win32.GetCursorPos(out var hit);
                 return Scene.HitTest(hit.X, hit.Y) is not null
                     ? new IntPtr(Win32.HTCLIENT)
@@ -300,7 +551,7 @@ internal sealed class OverlayWindow : IDisposable
                 return new IntPtr(Win32.MA_NOACTIVATE);
 
             case Win32.WM_SETCURSOR:
-                if (!EditorMode || Scene is null) break;
+                if (!EditorMode || _gamePassthrough || Scene is null) break;
                 Win32.GetCursorPos(out var cursor);
                 _lastInteraction = Environment.TickCount64;
                 var hover = Scene.HitTest(cursor.X, cursor.Y);
@@ -326,10 +577,20 @@ internal sealed class OverlayWindow : IDisposable
                 LayersEdited?.Invoke();
                 return IntPtr.Zero;
 
-            case Win32.WM_LBUTTONDBLCLK:
-                if (!EditorMode || Scene is null) break;
-                Win32.GetCursorPos(out var click);
-                ShowLayerMenu(Scene.HitTest(click.X, click.Y), click);
+            case Win32.WM_RBUTTONDBLCLK:
+                if (_gamePassthrough || Scene is null) break;
+                Win32.GetCursorPos(out var rclick);
+                TryShowLayerMenu(rclick);
+                return IntPtr.Zero;
+
+            case WM_APP_SHOW_MENU:
+                if (_gamePassthrough || Scene is null) return IntPtr.Zero;
+                TryShowLayerMenu(new Win32.POINT { X = (int)wParam, Y = (int)lParam });
+                return IntPtr.Zero;
+
+            case WM_APP_GAME_PASSTHROUGH:
+                _gamePassthrough = wParam != IntPtr.Zero;
+                ApplyMouseInteractivity();
                 return IntPtr.Zero;
         }
 
@@ -363,7 +624,6 @@ internal sealed class OverlayWindow : IDisposable
 
         if (_resizing)
         {
-            // La esquina inferior derecha escala de forma proporcional, sin deformar.
             double baseWidth = layer.Asset.Width * _dragStartScale;
             double delta = ((point.X - _dragStart.X) + (point.Y - _dragStart.Y)) / 2.0;
             layer.Scale = Math.Clamp((baseWidth + delta) / layer.Asset.Width, 0.05, 8.0);
@@ -380,7 +640,17 @@ internal sealed class OverlayWindow : IDisposable
         return IntPtr.Zero;
     }
 
-    /// <summary>Menu del doble clic: fijar, atravesar clics, tamano, orden y salida.</summary>
+    private void TryShowLayerMenu(Win32.POINT point)
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastMenuOpenedTicks < 250) return;
+        _lastMenuOpenedTicks = now;
+
+        var layer = Scene?.HitTestAny(point.X, point.Y);
+        if (layer is not null)
+            ShowLayerMenu(layer, point);
+    }
+
     private void ShowLayerMenu(LayerRuntime? layer, Win32.POINT point)
     {
         IntPtr menu = Win32.CreatePopupMenu();
@@ -450,138 +720,138 @@ internal sealed class OverlayWindow : IDisposable
         _ => "desconocido",
     };
 
-    /// <summary>Sincroniza los visuales con la escena: altas, bajas, orden Z y transformaciones.</summary>
+    /// <summary>Sincroniza las texturas GPU activas y la region de entrada del monitor.</summary>
     public void Sync(IReadOnlyList<LayerRuntime> layers)
     {
-        if (_root is null) return;
+        var needed = new HashSet<AssetPlayback>();
+        int activeCount = 0;
 
-        var wanted = new Dictionary<string, LayerRuntime>();
         foreach (var layer in layers)
         {
-            if (!layer.Visible) continue;
-            if (!Contains(layer.CenterX, layer.CenterY)) continue;
-            wanted[layer.Id] = layer;
+            if (!layer.Visible || !Contains(layer.CenterX, layer.CenterY)) continue;
+            activeCount++;
+            needed.Add(layer.Playback);
         }
+        _activeLayerCount = activeCount;
 
-        // Bajas
         bool removedAny = false;
-        foreach (var id in _views.Keys.ToList())
+        foreach (var pb in _textures.Keys.ToList())
         {
-            if (wanted.ContainsKey(id)) continue;
-            var view = _views[id];
-            if (view.Attached) _root.RemoveVisual(view.Visual);
-            ReleaseSurface(view.Layer.Playback);
-            view.Dispose();
-            _views.Remove(id);
+            if (needed.Contains(pb)) continue;
+            _textures[pb].Dispose();
+            _textures.Remove(pb);
             removedAny = true;
         }
 
-        // Altas
-        foreach (var (id, layer) in wanted)
+        foreach (var pb in needed)
         {
-            if (_views.ContainsKey(id)) continue;
-            var shared = AcquireSurface(layer.Playback);
-            _gfx.Composition.CreateVisual(out IDCompositionVisual visual).CheckError();
-            _gfx.Composition.CreateEffectGroup(out IDCompositionEffectGroup effect).CheckError();
-            visual.SetContent(shared.Surface);
-            visual.SetEffect(effect);
-            visual.SetBitmapInterpolationMode(Vortice.DirectComposition.BitmapInterpolationMode.Linear);
-            _views[id] = new LayerView { Layer = layer, Visual = visual, SharedSurface = shared, Effect = effect };
-        }
-
-        // Orden Z: se re-enganchan todos los visuales en orden
-        foreach (var view in _views.Values)
-        {
-            if (view.Attached) { _root.RemoveVisual(view.Visual); view.Attached = false; }
-        }
-        foreach (var layer in layers)
-        {
-            if (!layer.Visible || !wanted.ContainsKey(layer.Id)) continue;
-            var view = _views[layer.Id];
-            _root.AddVisual(view.Visual, true, null);
-            view.Attached = true;
-        }
-
-        // Transformaciones, opacidad y posicion (sin re-render de la textura)
-        foreach (var view in _views.Values)
-        {
-            if (view.AppliedX != view.Layer.X || view.AppliedY != view.Layer.Y)
-            {
-                view.Visual.SetOffsetX((float)(view.Layer.X - Bounds.Left));
-                view.Visual.SetOffsetY((float)(view.Layer.Y - Bounds.Top));
-                view.AppliedX = view.Layer.X;
-                view.AppliedY = view.Layer.Y;
-            }
-            if (!view.AppliedScale.Equals(view.Layer.Scale))
-            {
-                view.Visual.SetTransform(System.Numerics.Matrix3x2.CreateScale((float)view.Layer.Scale));
-                view.AppliedScale = view.Layer.Scale;
-            }
-            if (!view.AppliedOpacity.Equals(view.Layer.Opacity))
-            {
-                view.Effect.SetOpacity((float)view.Layer.Opacity);
-                view.AppliedOpacity = view.Layer.Opacity;
-            }
+            if (_textures.ContainsKey(pb)) continue;
+            int w = pb.FrameWidth, h = pb.FrameHeight;
+            var (tex, srv) = _gfx.CreateSpriteTexture(w, h);
+            _textures[pb] = new GpuTexture(tex, srv, w, h) { Refs = 1 };
         }
 
         if (removedAny) _gfx.Trim();
-
-        // Cambios hechos desde los botones de la interfaz: la zona que acepta raton debe seguirlos.
+        _hasPresentedOnce = false; // forzar 1 Present completo tras cambios de capas para limpiar restos
         if (EditorMode) UpdateInputRegion();
     }
 
-    private SharedSurface AcquireSurface(AssetPlayback playback)
+    /// <summary>Sube el frame del asset a su textura GPU (recreandola si cambio la resolucion del cache).</summary>
+    public bool UploadPlaybackFrame(AssetPlayback playback, byte[]? pixels, int index, int frameW, int frameH)
     {
-        if (_surfaces.TryGetValue(playback, out var existing))
-        {
-            existing.Refs++;
-            return existing;
-        }
+        if (!_textures.TryGetValue(playback, out var gpuTex)) return false;
 
-        _gfx.Composition.CreateSurface((uint)playback.Asset.Width, (uint)playback.Asset.Height,
-            Format.B8G8R8A8_UNorm, AlphaMode.Premultiplied, out IDCompositionSurface surface).CheckError();
-        var created = new SharedSurface { Surface = surface, Refs = 1 };
-        _surfaces[playback] = created;
-        return created;
-    }
-
-    private void ReleaseSurface(AssetPlayback playback)
-    {
-        if (!_surfaces.TryGetValue(playback, out var shared)) return;
-        shared.Refs--;
-        if (shared.Refs > 0) return;
-        _surfaces.Remove(playback);
-        shared.Dispose();
-    }
-
-    /// <summary>
-    /// Sube a la superficie compartida del asset el frame indicado si cambio.
-    /// Si varias capas usan el mismo archivo, se sube una sola vez.
-    /// </summary>
-    public bool UploadPlaybackFrame(AssetPlayback playback, byte[]? pixels, int index)
-    {
-        if (!_surfaces.TryGetValue(playback, out var shared)) return false;
-        if (shared.LastUploadedFrame == index) return false;
+        bool resized = gpuTex.Width != frameW || gpuTex.Height != frameH;
+        if (!resized && gpuTex.LastUploadedFrame == index) return false;
 
         var frame = pixels ?? playback.Player.GetFrame(index);
-        int w = playback.Asset.Width, h = playback.Asset.Height;
+        if (frame.Length < frameW * frameH * 4) return false;
 
-        using var tex = shared.Surface.BeginDraw<ID3D11Texture2D>(null, out var offset);
-        _gfx.Context.UpdateSubresource<byte>(frame, tex, 0, (uint)(w * 4), (uint)(w * 4 * h),
-            new Box(offset.X, offset.Y, 0, offset.X + w, offset.Y + h, 1));
-        shared.Surface.EndDraw();
-        shared.LastUploadedFrame = index;
+        if (resized)
+        {
+            gpuTex.Srv.Dispose();
+            gpuTex.Texture.Dispose();
+            var (newTex, newSrv) = _gfx.CreateSpriteTexture(frameW, frameH);
+            gpuTex.Texture = newTex;
+            gpuTex.Srv = newSrv;
+            gpuTex.Width = frameW;
+            gpuTex.Height = frameH;
+        }
+
+        _gfx.UploadToTexture(gpuTex.Texture, frame, frameW, frameH);
+        gpuTex.LastUploadedFrame = index;
         return true;
     }
 
-    public bool HasActiveLayers => _views.Count > 0;
+    /// <summary>
+    /// Compone todas las capas visibles del monitor en 1 sola pasada D3D11 y presenta el SwapChain
+    /// indicando a dwm.exe solo los rectangulos sucios de las capas que realmente cambiaron (Present1).
+    /// </summary>
+    public void Render(IReadOnlyList<LayerRuntime> layers, HashSet<AssetPlayback>? changedPlaybacks = null)
+    {
+        if (_rtv is null || _swapChain is null) return;
+
+        _gfx.BeginFrame(_rtv, _width, _height);
+
+        float invW = 2.0f / _width;
+        float invH = 2.0f / _height;
+        _currDirtyRects.Clear();
+
+        foreach (var layer in layers)
+        {
+            if (!layer.Visible || layer.Opacity <= 0.001) continue;
+            if (!Contains(layer.CenterX, layer.CenterY)) continue;
+            if (!_textures.TryGetValue(layer.Playback, out var gpuTex) || gpuTex.LastUploadedFrame < 0) continue;
+
+            float lx = (float)(layer.X - Bounds.Left);
+            float ly = (float)(layer.Y - Bounds.Top);
+            float lw = (float)layer.WidthOnScreen;
+            float lh = (float)layer.HeightOnScreen;
+
+            float x0 = lx * invW - 1.0f;
+            float x1 = (lx + lw) * invW - 1.0f;
+            float y0 = 1.0f - ly * invH;
+            float y1 = 1.0f - (ly + lh) * invH;
+
+            _gfx.DrawSprite(gpuTex.Srv, x0, y0, x1, y1, (float)layer.Opacity);
+
+            if (changedPlaybacks is null || changedPlaybacks.Contains(layer.Playback))
+            {
+                int rLeft = Math.Clamp((int)Math.Floor(lx) - 1, 0, _width);
+                int rTop = Math.Clamp((int)Math.Floor(ly) - 1, 0, _height);
+                int rRight = Math.Clamp((int)Math.Ceiling(lx + lw) + 1, 0, _width);
+                int rBottom = Math.Clamp((int)Math.Ceiling(ly + lh) + 1, 0, _height);
+                if (rRight > rLeft && rBottom > rTop)
+                    _currDirtyRects.Add(new Vortice.RawRect(rLeft, rTop, rRight, rBottom));
+            }
+        }
+
+        if (!_hasPresentedOnce || changedPlaybacks is null)
+        {
+            _swapChain.Present(0, PresentFlags.None);
+            _hasPresentedOnce = true;
+        }
+        else if (_currDirtyRects.Count > 0 || _prevDirtyRects.Count > 0)
+        {
+            // Combinar rects actuales + previos (FlipSequential tiene 2 buffers) para evitar rastros
+            var dirty = new Vortice.RawRect[_currDirtyRects.Count + _prevDirtyRects.Count];
+            _currDirtyRects.CopyTo(dirty, 0);
+            _prevDirtyRects.CopyTo(dirty, _currDirtyRects.Count);
+
+            var pp = new PresentParameters { DirtyRectangles = dirty };
+            _swapChain.Present1(0, PresentFlags.None, pp);
+        }
+
+        _prevDirtyRects.Clear();
+        _prevDirtyRects.AddRange(_currDirtyRects);
+    }
 
     public void Dispose()
     {
-        foreach (var view in _views.Values) view.Dispose();
-        _views.Clear();
-        foreach (var surface in _surfaces.Values) surface.Dispose();
-        _surfaces.Clear();
+        foreach (var tex in _textures.Values) tex.Dispose();
+        _textures.Clear();
+        _rtv?.Dispose();
+        _swapChain?.Dispose();
         _root?.Dispose();
         _target?.Dispose();
         if (Hwnd != IntPtr.Zero)

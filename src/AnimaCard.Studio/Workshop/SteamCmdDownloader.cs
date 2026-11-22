@@ -82,10 +82,17 @@ internal sealed class SteamCmdDownloader
                 },
                 ct);
 
-            if (outcome.ExitCode == -2)
+            if (outcome.Cancelled)
                 return new DownloadOutcome(false, null, null, "descarga cancelada");
-            if (outcome.ExitCode is -3 or -4 || outcome.ExitCode != 0 && outcome.Error is not null)
+            if (outcome.ExitCode is -3 or -4 || (outcome.ExitCode != 0 && outcome.Error is not null))
                 return new DownloadOutcome(false, null, null, outcome.Error ?? "SteamCMD no respondió");
+
+            var fatalLine = ExtractFatalError(outcome.Output);
+            if (fatalLine is not null)
+            {
+                Log.Write(AppPaths.StudioLogFile, $"descarga {itemId} error fatal SteamCMD (exit={outcome.ExitCode}): {fatalLine}");
+                return new DownloadOutcome(false, null, null, fatalLine);
+            }
 
             var asset = FindAsset(target);
             if (asset is null)
@@ -187,7 +194,7 @@ internal sealed class SteamCmdDownloader
 
     // ---------- ejecucion ----------
 
-    private sealed record RunOutcome(int ExitCode, string Output, string? Error);
+    private sealed record RunOutcome(int ExitCode, string Output, string? Error, bool Cancelled = false);
 
     private static async Task<RunOutcome> RunAsync(
         string exe, IReadOnlyList<string> arguments, TimeSpan maxDuration, TimeSpan idleTimeout,
@@ -245,7 +252,7 @@ internal sealed class SteamCmdDownloader
             catch (OperationCanceledException)
             {
                 KillTree(process);
-                return new RunOutcome(-2, output.ToString(), "cancelado");
+                return new RunOutcome(-2, output.ToString(), "cancelado", Cancelled: true);
             }
 
             if (Environment.TickCount64 - lastOutput > (long)idleTimeout.TotalMilliseconds)
@@ -335,6 +342,18 @@ internal sealed class SteamCmdDownloader
         {
             Log.Write(AppPaths.StudioLogFile, $"no se pudo limpiar {folder}: {ex.Message}");
         }
+    }
+
+    private static string? ExtractFatalError(string output)
+    {
+        if (string.IsNullOrEmpty(output)) return null;
+        foreach (var raw in output.Split('\n'))
+        {
+            var line = raw.Trim();
+            int idx = line.IndexOf("Fatal Error:", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0) return line[(idx + "Fatal Error:".Length)..].Trim();
+        }
+        return null;
     }
 
     private static string Tail(string text, int length) =>

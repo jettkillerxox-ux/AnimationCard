@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Drawing;
 using System.IO.Compression;
 using System.Runtime.CompilerServices;
@@ -206,14 +207,12 @@ internal static class ApngDecoder
         private readonly byte[]? _palette, _paletteAlpha;
         /// <summary>Lienzo compuesto, ya en BGRA premultiplicado: es tambien el frame que se sube.</summary>
         private readonly byte[] _canvas;
-        private readonly Buffers _buffers = new();
         private readonly object _gate = new();
 
         /// <summary>Todos los frames pintan el lienzo entero reemplazando: cada uno se pinta solo.</summary>
         private readonly bool _seekable;
 
         private FileStream? _stream;
-        private byte[]? _chunk;
         private byte[]? _snapshot;
         private bool _snapshotValid;
         private int _cursor = -1;
@@ -238,8 +237,7 @@ internal static class ApngDecoder
 
         public bool CanSeek => _seekable;
 
-        public long RamBytes => _canvas.Length + (_snapshot?.Length ?? 0)
-            + (_chunk?.Length ?? 0) + _buffers.Filtered.Length + _buffers.Raw.Length + _buffers.Rgba.Length;
+        public long RamBytes => _canvas.Length + (_snapshot?.Length ?? 0);
 
         public bool HasFrame(int index) =>
             _frames.Count == 0 || _broken || index == _outputIndex;
@@ -320,33 +318,46 @@ internal static class ApngDecoder
             return DecodeSingle(frame);
         }
 
-        /// <summary>Decodifica un frame y lo pinta sobre el lienzo, sin mirar los anteriores.</summary>
+        /// <summary>Decodifica un frame usando buffers temporales compartidos (ArrayPool) sin retener decenas de MB por asset.</summary>
         private bool DecodeSingle(ApngFrame frame)
         {
-            int length = ReadChunks(frame);
-            if (length <= 0) return false;
+            int total = frame.TotalLength;
+            if (total <= 0) return false;
 
-            // Si el frame reemplaza todo el lienzo, se escribe directo en _canvas (ahorra 1 copia de varios MB).
-            bool directToCanvas = frame.BlendOp == 0 && frame.X == 0 && frame.Y == 0
-                && frame.Width == _width && frame.Height == _height;
+            byte[] chunk = ArrayPool<byte>.Shared.Rent(total);
+            try
+            {
+                int length = ReadChunks(frame, chunk);
+                if (length <= 0) return false;
 
-            if (!DecodeFrame(_chunk!, length, frame, _channels, _bitDepth, _palette, _paletteAlpha, _buffers,
-                    directToCanvas ? _canvas : null))
-                return false;
+                bool directToCanvas = frame.BlendOp == 0 && frame.X == 0 && frame.Y == 0
+                    && frame.Width == _width && frame.Height == _height;
 
-            if (!directToCanvas)
-                Blend(_canvas, _width, _height, frame, _buffers.Rgba);
-            return true;
+                byte[]? rgba = directToCanvas ? null : ArrayPool<byte>.Shared.Rent(frame.Width * frame.Height * 4);
+                try
+                {
+                    if (!DecodeFrame(chunk, length, frame, _channels, _bitDepth, _palette, _paletteAlpha,
+                            directToCanvas ? _canvas : rgba!))
+                        return false;
+
+                    if (!directToCanvas)
+                        Blend(_canvas, _width, _height, frame, rgba!);
+                    return true;
+                }
+                finally
+                {
+                    if (rgba is not null) ArrayPool<byte>.Shared.Return(rgba);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk);
+            }
         }
 
         /// <summary>Trae del archivo solo los bytes comprimidos de este frame.</summary>
-        private int ReadChunks(ApngFrame frame)
+        private int ReadChunks(ApngFrame frame, byte[] buffer)
         {
-            int total = frame.TotalLength;
-            if (total <= 0) return 0;
-
-            if (_chunk is null || _chunk.Length < total) _chunk = new byte[total];
-
             try
             {
                 _stream ??= new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16);
@@ -354,7 +365,7 @@ internal static class ApngDecoder
                 foreach (var (offset, length) in frame.Chunks)
                 {
                     _stream.Position = offset;
-                    if (ReadExactly(_stream, _chunk, written, length) != length) return 0;
+                    if (ReadExactly(_stream, buffer, written, length) != length) return 0;
                     written += length;
                 }
                 return written;
@@ -372,7 +383,6 @@ internal static class ApngDecoder
             {
                 _stream?.Dispose();
                 _stream = null;
-                _chunk = null;
                 _snapshot = null;
                 _snapshotValid = false;
                 _cursor = -1;
@@ -380,180 +390,156 @@ internal static class ApngDecoder
         }
     }
 
-    /// <summary>Buffers reutilizados durante la decodificacion: nada de reservar arrays por frame.
-    /// <c>Rgba</c> guarda el frame ya en BGRA premultiplicado.</summary>
-    private sealed class Buffers
-    {
-        public byte[] Filtered = Array.Empty<byte>();
-        public byte[] Raw = Array.Empty<byte>();
-        public byte[] Rgba = Array.Empty<byte>();
-
-        public void Ensure(int filtered, int raw, int rgba)
-        {
-            if (Filtered.Length < filtered) Filtered = new byte[filtered];
-            if (Raw.Length < raw) Raw = new byte[raw];
-            if (Rgba.Length < rgba) Rgba = new byte[rgba];
-        }
-    }
-
-    /// <summary>Descomprime, desfiltra y pasa el frame a BGRA premultiplicado en buffers reutilizados.</summary>
+    /// <summary>Descomprime, desfiltra y pasa el frame a BGRA premultiplicado usando buffers alquilados de ArrayPool.</summary>
     private static unsafe bool DecodeFrame(byte[] data, int length, ApngFrame frame, int channels, int bitDepth,
-        byte[]? palette, byte[]? paletteAlpha, Buffers buffers, byte[]? directTarget)
+        byte[]? palette, byte[]? paletteAlpha, byte[] targetBgra)
     {
         int bpp = channels * (bitDepth == 16 ? 2 : 1);
         int stride = frame.Width * bpp;
         int expected = stride * frame.Height + frame.Height;
         if (length == 0) return false;
 
-        int rgbaNeeded = directTarget is null ? frame.Width * frame.Height * 4 : 0;
-        buffers.Ensure(expected, stride * frame.Height, rgbaNeeded);
-        var filtered = buffers.Filtered;
-
-        int produced = 0;
+        byte[] filtered = ArrayPool<byte>.Shared.Rent(expected);
+        byte[] raw = ArrayPool<byte>.Shared.Rent(stride * frame.Height);
         try
         {
-            using var memory = new MemoryStream(data, 0, length, false);
-            using var zlib = new ZLibStream(memory, CompressionMode.Decompress);
-            while (produced < expected)
+            int produced = 0;
+            try
             {
-                int read = zlib.Read(filtered, produced, expected - produced);
-                if (read <= 0) break;
-                produced += read;
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Write(AppPaths.LogFile, $"apng frame corrupto: {ex.Message}");
-            return false;
-        }
-
-        if (produced < expected) return false;
-
-        var raw = buffers.Raw;
-        Unfilter(filtered, frame.Width, frame.Height, bpp, raw);
-        var rgba = directTarget ?? buffers.Rgba;
-        int total = frame.Width * frame.Height;
-        int step = bitDepth == 16 ? 2 : 1; // en 16 bits se queda el byte alto
-
-        if (palette is not null)
-        {
-            int palLen = palette.Length;
-            int alphaLen = paletteAlpha?.Length ?? 0;
-            fixed (byte* pRaw = raw, pDst = rgba, pPal = palette, pPalA = paletteAlpha)
-            {
-                uint* dst32 = (uint*)pDst;
-                for (int i = 0; i < total; i++)
+                using var memory = new MemoryStream(data, 0, length, false);
+                using var zlib = new ZLibStream(memory, CompressionMode.Decompress);
+                while (produced < expected)
                 {
-                    int index = pRaw[i];
-                    int entry = index * 3;
-                    int alpha = pPalA != null && index < alphaLen ? pPalA[index] : 255;
-                    if (entry + 2 >= palLen || alpha == 0)
-                    {
-                        dst32[i] = 0;
-                        continue;
-                    }
-                    if (alpha == 255)
-                    {
-                        dst32[i] = (uint)(pPal[entry + 2] | (pPal[entry + 1] << 8) | (pPal[entry] << 16) | (255 << 24));
-                    }
-                    else
-                    {
-                        uint b = (uint)(((pPal[entry + 2] * alpha + 128) * 257) >> 16);
-                        uint g = (uint)(((pPal[entry + 1] * alpha + 128) * 257) >> 16);
-                        uint r = (uint)(((pPal[entry] * alpha + 128) * 257) >> 16);
-                        dst32[i] = b | (g << 8) | (r << 16) | ((uint)alpha << 24);
-                    }
+                    int read = zlib.Read(filtered, produced, expected - produced);
+                    if (read <= 0) break;
+                    produced += read;
                 }
             }
+            catch (Exception ex)
+            {
+                Log.Write(AppPaths.LogFile, $"apng frame corrupto: {ex.Message}");
+                return false;
+            }
+
+            if (produced < expected) return false;
+
+            Unfilter(filtered, frame.Width, frame.Height, bpp, raw);
+            var rgba = targetBgra;
+            int total = frame.Width * frame.Height;
+            int step = bitDepth == 16 ? 2 : 1;
+
+            if (palette is not null)
+            {
+                int palLen = palette.Length;
+                int alphaLen = paletteAlpha?.Length ?? 0;
+                fixed (byte* pRaw = raw, pDst = rgba, pPal = palette, pPalA = paletteAlpha)
+                {
+                    uint* dst32 = (uint*)pDst;
+                    for (int i = 0; i < total; i++)
+                    {
+                        int index = pRaw[i];
+                        int entry = index * 3;
+                        int alpha = pPalA != null && index < alphaLen ? pPalA[index] : 255;
+                        if (entry + 2 >= palLen || alpha == 0)
+                        {
+                            dst32[i] = 0;
+                            continue;
+                        }
+                        if (alpha == 255)
+                        {
+                            dst32[i] = (uint)(pPal[entry + 2] | (pPal[entry + 1] << 8) | (pPal[entry] << 16) | (255 << 24));
+                        }
+                        else
+                        {
+                            uint b = (uint)(((pPal[entry + 2] * alpha + 128) * 257) >> 16);
+                            uint g = (uint)(((pPal[entry + 1] * alpha + 128) * 257) >> 16);
+                            uint r = (uint)(((pPal[entry] * alpha + 128) * 257) >> 16);
+                            dst32[i] = b | (g << 8) | (r << 16) | ((uint)alpha << 24);
+                        }
+                    }
+                }
+                return true;
+            }
+
+            if (bitDepth == 8 && channels == 3)
+            {
+                fixed (byte* pRaw = raw, pDst = rgba)
+                {
+                    byte* src = pRaw;
+                    uint* dst = (uint*)pDst;
+                    for (int i = 0; i < total; i++, src += 3)
+                        dst[i] = (uint)(src[2] | (src[1] << 8) | (src[0] << 16) | (255 << 24));
+                }
+                return true;
+            }
+
+            if (bitDepth == 8 && channels == 4)
+            {
+                fixed (byte* pRaw = raw, pDst = rgba)
+                {
+                    uint* src = (uint*)pRaw;
+                    uint* dst = (uint*)pDst;
+                    for (int i = 0; i < total; i++)
+                    {
+                        uint px = src[i];
+                        uint alpha = px >> 24;
+                        if (alpha == 0)
+                            dst[i] = 0;
+                        else if (alpha == 255)
+                            dst[i] = (px & 0xFF00FF00u) | ((px & 0xFFu) << 16) | ((px >> 16) & 0xFFu);
+                        else
+                        {
+                            uint r = px & 0xFFu;
+                            uint g = (px >> 8) & 0xFFu;
+                            uint b = (px >> 16) & 0xFFu;
+                            b = ((b * alpha + 128) * 257) >> 16;
+                            g = ((g * alpha + 128) * 257) >> 16;
+                            r = ((r * alpha + 128) * 257) >> 16;
+                            dst[i] = b | (g << 8) | (r << 16) | (alpha << 24);
+                        }
+                    }
+                }
+                return true;
+            }
+
+            for (int i = 0, p = 0, o = 0; i < total; i++, p += bpp, o += 4)
+            {
+                switch (channels)
+                {
+                    case 1:
+                        byte gray = raw[p];
+                        rgba[o] = rgba[o + 1] = rgba[o + 2] = gray;
+                        rgba[o + 3] = 255;
+                        break;
+                    case 2:
+                        int alpha2 = raw[p + step];
+                        byte gray2 = raw[p];
+                        rgba[o] = rgba[o + 1] = rgba[o + 2] = Premultiplied.Of(alpha2, gray2);
+                        rgba[o + 3] = (byte)alpha2;
+                        break;
+                    case 3:
+                        rgba[o] = raw[p + 2 * step];
+                        rgba[o + 1] = raw[p + step];
+                        rgba[o + 2] = raw[p];
+                        rgba[o + 3] = 255;
+                        break;
+                    default:
+                        int alpha4 = raw[p + 3 * step];
+                        rgba[o] = Premultiplied.Of(alpha4, raw[p + 2 * step]);
+                        rgba[o + 1] = Premultiplied.Of(alpha4, raw[p + step]);
+                        rgba[o + 2] = Premultiplied.Of(alpha4, raw[p]);
+                        rgba[o + 3] = (byte)alpha4;
+                        break;
+                }
+            }
+
             return true;
         }
-
-        if (bitDepth == 8 && channels == 3)
+        finally
         {
-            fixed (byte* pRaw = raw, pDst = rgba)
-            {
-                byte* src = pRaw;
-                uint* dst = (uint*)pDst;
-                for (int i = 0; i < total; i++, src += 3)
-                {
-                    dst[i] = (uint)(src[2] | (src[1] << 8) | (src[0] << 16) | (255 << 24));
-                }
-            }
-            return true;
+            ArrayPool<byte>.Shared.Return(filtered);
+            ArrayPool<byte>.Shared.Return(raw);
         }
-
-        if (bitDepth == 8 && channels == 4)
-        {
-            fixed (byte* pRaw = raw, pDst = rgba)
-            {
-                uint* src = (uint*)pRaw;
-                uint* dst = (uint*)pDst;
-                for (int i = 0; i < total; i++)
-                {
-                    uint px = src[i];
-                    uint alpha = px >> 24;
-                    if (alpha == 0)
-                    {
-                        dst[i] = 0;
-                    }
-                    else if (alpha == 255)
-                    {
-                        // RGBA -> BGRA en una operacion
-                        dst[i] = (px & 0xFF00FF00u) | ((px & 0xFFu) << 16) | ((px >> 16) & 0xFFu);
-                    }
-                    else
-                    {
-                        uint r = px & 0xFFu;
-                        uint g = (px >> 8) & 0xFFu;
-                        uint b = (px >> 16) & 0xFFu;
-                        b = ((b * alpha + 128) * 257) >> 16;
-                        g = ((g * alpha + 128) * 257) >> 16;
-                        r = ((r * alpha + 128) * 257) >> 16;
-                        dst[i] = b | (g << 8) | (r << 16) | (alpha << 24);
-                    }
-                }
-            }
-            return true;
-        }
-
-        for (int i = 0, p = 0, o = 0; i < total; i++, p += bpp, o += 4)
-        {
-            switch (channels)
-            {
-                case 1:
-                {
-                    byte gray = raw[p];
-                    rgba[o] = rgba[o + 1] = rgba[o + 2] = gray;
-                    rgba[o + 3] = 255;
-                    break;
-                }
-                case 2:
-                {
-                    int alpha = raw[p + step];
-                    byte gray = raw[p];
-                    rgba[o] = rgba[o + 1] = rgba[o + 2] = Premultiplied.Of(alpha, gray);
-                    rgba[o + 3] = (byte)alpha;
-                    break;
-                }
-                case 3:
-                    rgba[o] = raw[p + 2 * step];
-                    rgba[o + 1] = raw[p + step];
-                    rgba[o + 2] = raw[p];
-                    rgba[o + 3] = 255;
-                    break;
-                default:
-                {
-                    int alpha = raw[p + 3 * step];
-                    rgba[o] = Premultiplied.Of(alpha, raw[p + 2 * step]);
-                    rgba[o + 1] = Premultiplied.Of(alpha, raw[p + step]);
-                    rgba[o + 2] = Premultiplied.Of(alpha, raw[p]);
-                    rgba[o + 3] = (byte)alpha;
-                    break;
-                }
-            }
-        }
-
-        return true;
     }
 
     private static unsafe void Unfilter(byte[] filtered, int width, int height, int bpp, byte[] output)
