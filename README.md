@@ -1,4 +1,4 @@
-<img width="1919" height="1059" alt="image" src="https://github.com/user-attachments/assets/07869921-9deb-4fe9-b8dd-43446fce863e" /># AnimaCard
+
 
 Motor ligero de animaciones sobre el escritorio para Windows 10/11 con Direct3D 11 y DirectComposition.
 
