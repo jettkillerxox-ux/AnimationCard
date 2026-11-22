@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore
+        run: dotnet restore AnimaCard.sln
+
+      - name: Build Debug
+        run: dotnet build AnimaCard.sln --no-restore -c Debug
+
+      - name: Build Release
+        run: dotnet build AnimaCard.sln --no-restore -c Release
+

@@ -1,0 +1,45 @@
+# Build results
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+out/
+publish/
+artifacts/
+
+# Visual Studio / IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.userprefs
+*.swp
+*~
+
+# NuGet / .NET caches
+*.nupkg
+*.snupkg
+*.nuget.props
+*.nuget.targets
+project.lock.json
+project.fragment.lock.json
+packages/
+
+# Debug / Crash / OS files
+*.pdb
+*.log
+*.dmp
+*.cache
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+# Local test assets & assistant metadata
+.test-assets/
+.cloud-attachments/
+.freebuff/
+
