@@ -514,45 +514,12 @@ internal sealed class OverlayWindow : IDisposable
     {
         if (Hwnd == IntPtr.Zero) return;
 
-        if (!EditorMode || _gamePassthrough || Scene is null)
-        {
-            // Con WS_EX_LAYERED | WS_EX_TRANSPARENT activo, IntPtr.Zero deja todas las animaciones
-            // 100% visibles y 100% click-through en toda la pantalla.
-            Win32.SetWindowRgn(Hwnd, IntPtr.Zero, true);
-            return;
-        }
-
-        const int pad = 14;
-        // Solo las capas interactivas (sin ClickThrough ni Locked) reciben clics izquierdos;
-        // el resto de la pantalla atraviesa los clics limpiamente a las ventanas de atras.
-        var layers = Scene.Snapshot().Where(l => Scene.IsInteractive(l) && Contains(l.CenterX, l.CenterY)).ToList();
-
-        // Si ninguna capa es interactiva (todas con Fijar o Atravesar clics), usar WS_EX_LAYERED | WS_EX_TRANSPARENT
-        // con region nula para que sigan 100% visibles sin recortarse en Windows 11.
-        if (layers.Count == 0)
-        {
-            long st = Win32.GetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE).ToInt64();
-            long pt = st | Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT;
-            if (pt != st)
-                Win32.SetWindowLongPtr(Hwnd, Win32.GWL_EXSTYLE, (IntPtr)pt);
-            Win32.SetWindowRgn(Hwnd, IntPtr.Zero, true);
-            return;
-        }
-
-        IntPtr combined = Win32.CreateRectRgn(0, 0, 0, 0);
-        foreach (var layer in layers)
-        {
-            var (left, top, right, bottom) = layer.RectOnScreen;
-            var part = Win32.CreateRectRgn(
-                (int)Math.Round(left - pad) - Bounds.Left,
-                (int)Math.Round(top - pad) - Bounds.Top,
-                (int)Math.Round(right + pad) - Bounds.Left,
-                (int)Math.Round(bottom + pad) - Bounds.Top);
-            Win32.CombineRgn(combined, combined, part, Win32.RGN_OR);
-            Win32.DeleteObject(part);
-        }
-
-        Win32.SetWindowRgn(Hwnd, combined, true);
+        // La visibilidad la decide Render(): dibuja todas las capas visibles.
+        // Los clics los decide WM_NCHITTEST: devuelve HTTRANSPARENT fuera de
+        // las capas interactivas. SetWindowRgn con una region parcial RECORTA
+        // lo visible: nunca usarlo para implementar click-through.
+        // Por eso la region queda siempre nula, en modo edicion y fuera de el.
+        Win32.SetWindowRgn(Hwnd, IntPtr.Zero, true);
     }
 
     private IntPtr OverlayWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
