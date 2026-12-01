@@ -34,6 +34,11 @@ public partial class MainWindow : Window
 
     private string? _selectedLayerId;
     private bool _syncing;
+
+    // C3: debounce de sliders (~120 ms): los ValueChanged llegan decenas de
+    // veces por segundo al arrastrar; solo se envía el último valor.
+    private System.Windows.Threading.DispatcherTimer? _sliderDebounceTimer;
+    private UpdateLayerPayload? _pendingSliderUpdate;
     private bool _layersVisible = true;
 
     // Estado de la tienda
@@ -74,6 +79,11 @@ public partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            // C3: enviar el último valor de slider pendiente antes de cerrar.
+            _sliderDebounceTimer?.Stop();
+            var pendingSlider = _pendingSliderUpdate;
+            _pendingSliderUpdate = null;
+            if (pendingSlider is not null) PushUpdate(pendingSlider);
             try { _shopLoadCts?.Cancel(); } catch { }
             try { _downloadCts?.Cancel(); } catch { }
             ClearVaultKey();
@@ -288,6 +298,45 @@ public partial class MainWindow : Window
         _ = _client.SendAsync(IpcContract.UpdateLayer, payload);
     }
 
+    /// <summary>C3: envía cambios de slider con debounce de ~120 ms. Coalesca
+    /// por propiedad (Scale/Opacity/Speed) para no perder el valor final de un
+    /// slider si se mueve otro distinto dentro de la ventana de debounce.</summary>
+    private void PushSliderUpdate(UpdateLayerPayload payload)
+    {
+        if (_syncing || _selectedLayerId is null) return;
+
+        if (_pendingSliderUpdate is null || _pendingSliderUpdate.Id != _selectedLayerId)
+        {
+            // Capa distinta a la del valor pendiente: enviar lo pendiente ya mismo.
+            var stale = _pendingSliderUpdate;
+            _pendingSliderUpdate = null;
+            if (stale is not null) PushUpdate(stale);
+            _pendingSliderUpdate = new UpdateLayerPayload { Id = _selectedLayerId };
+        }
+
+        if (payload.Scale is not null) _pendingSliderUpdate.Scale = payload.Scale;
+        if (payload.Opacity is not null) _pendingSliderUpdate.Opacity = payload.Opacity;
+        if (payload.Speed is not null) _pendingSliderUpdate.Speed = payload.Speed;
+
+        if (_sliderDebounceTimer is null)
+        {
+            _sliderDebounceTimer = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(120),
+            };
+            _sliderDebounceTimer.Tick += (_, _) =>
+            {
+                _sliderDebounceTimer.Stop();
+                if (_syncing) { _sliderDebounceTimer.Start(); return; }
+                var pending = _pendingSliderUpdate;
+                _pendingSliderUpdate = null;
+                if (pending is not null) PushUpdate(pending);
+            };
+        }
+        _sliderDebounceTimer.Stop();
+        _sliderDebounceTimer.Start();
+    }
+
     private void OnNudgeClick(object sender, RoutedEventArgs e)
     {
         var layer = SelectedLayer;
@@ -315,21 +364,21 @@ public partial class MainWindow : Window
     {
         if (ScaleValueText is null) return;
         ScaleValueText.Text = $"{Math.Round(e.NewValue):0}%";
-        PushUpdate(new UpdateLayerPayload { Scale = e.NewValue / 100.0 });
+        PushSliderUpdate(new UpdateLayerPayload { Scale = e.NewValue / 100.0 });
     }
 
     private void OnOpacitySliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (OpacityValueText is null) return;
         OpacityValueText.Text = $"{Math.Round(e.NewValue):0}%";
-        PushUpdate(new UpdateLayerPayload { Opacity = e.NewValue / 100.0 });
+        PushSliderUpdate(new UpdateLayerPayload { Opacity = e.NewValue / 100.0 });
     }
 
     private void OnSpeedSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (SpeedValueText is null) return;
         SpeedValueText.Text = $"{Math.Round(e.NewValue):0}%";
-        PushUpdate(new UpdateLayerPayload { Speed = e.NewValue / 100.0 });
+        PushSliderUpdate(new UpdateLayerPayload { Speed = e.NewValue / 100.0 });
     }
 
     private void OnSpeedResetClick(object sender, RoutedEventArgs e) => SpeedSlider.Value = 100;

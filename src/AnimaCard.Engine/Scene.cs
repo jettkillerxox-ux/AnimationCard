@@ -251,8 +251,21 @@ internal sealed class AssetPlayback : IDisposable
     {
         while (!_stop.IsCancellationRequested)
         {
+            if (_fullyCached)
+            {
+                // C6: caché RAM completa, no hay nada que decodificar. Esperar
+                // indefinidamente hasta que algo cambie: SwapToCache() /
+                // RestoreNative() ponen _fullyCached=false y hacen
+                // _bufferFree.Set(), y Dispose() hace _stop.Cancel() +
+                // _bufferFree.Set(). El hilo sigue vivo, asi que Start() no
+                // necesita reanudarlo. Antes despertaba cada 500 ms.
+                _bufferFree.WaitOne();
+                if (_stop.IsCancellationRequested) return;
+                continue;
+            }
             if (!_bufferFree.WaitOne(500)) continue;
             if (_stop.IsCancellationRequested) return;
+            if (_fullyCached) continue; // cambio de caché en vuelo: no decodificar
 
             if (_paused)
             {
@@ -612,8 +625,6 @@ internal sealed class SceneManager
             RebuildSnapshotLocked();
         }
         ReleaseAsset(layer.Playback);
-        // Devuelve al sistema la RAM de los frames que ya no se usan.
-        CompactMemory();
         Changed?.Invoke();
         return true;
     }

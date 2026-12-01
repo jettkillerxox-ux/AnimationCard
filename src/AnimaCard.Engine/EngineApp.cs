@@ -27,6 +27,11 @@ internal sealed class EngineApp : IDisposable
     private volatile bool _fullscreenGameActive;
     private Thread? _tickThread;
     private volatile bool _syncNeeded = true;
+    // C3: guardado de layers.json coalescado: los sliders mandan muchos
+    // UpdateLayer por segundo; guardar como mucho cada 500 ms, y siempre el
+    // último estado pendiente (TickLoop lo vacía, y salir/quitar lo fuerza).
+    private volatile bool _savePending;
+    private long _lastSaveTicks;
     private long _framesUploaded;
     private long _commits;
     private bool _layersVisible = true;
@@ -40,6 +45,9 @@ internal sealed class EngineApp : IDisposable
     private readonly HashSet<AssetPlayback> _uploadedThisTick = new();
     private readonly HashSet<AssetPlayback> _activePlaybacks = new();
     private readonly HashSet<OverlayWindow> _occludedOverlays = new();
+    // C2: rectángulos de ventanas que tapan capas, cacheados: solo se
+    // recalculan cada 250 ms (gate de oclusión) y se reutilizan entre ticks.
+    private List<Win32.RECT>? _coveringWindowsCache;
     private long _windowStart = Stopwatch.GetTimestamp();
     private long _lastOcclusionCheck;
     private bool _wasPausedAll;
@@ -525,6 +533,10 @@ internal sealed class EngineApp : IDisposable
 
             long now = Environment.TickCount64;
 
+            // C3: guardar el estado pendiente de los sliders (como mucho cada 500 ms).
+            if (_savePending && now - _lastSaveTicks >= 500)
+                FlushSave();
+
             if (now - _lastSummaryTicks > 60000)
             {
                 double windowSeconds = _workTicks == 0
@@ -550,7 +562,10 @@ internal sealed class EngineApp : IDisposable
             // Comprobacion periodica (cada 250 ms):
             // 1) Juegos en pantalla completa -> activa passthrough total de raton (Valorant/CS:GO nunca ven el overlay).
             // 2) En modo fondo -> detecta ventanas que tapan el monitor o capas individuales para pausarlas (0% CPU).
-            List<Win32.RECT>? coveringWindows = null;
+            // C2: la lista de ventanas que tapan capas se recalcula solo cada
+            // 250 ms (dentro del gate de oclusión) y se reutiliza entre ticks.
+            // Antes CollectCoveringWindows() corría en CADA tick (~30/s) en modo fondo.
+            List<Win32.RECT>? coveringWindows = _coveringWindowsCache;
             if (_layersVisible && now - _lastOcclusionCheck >= OcclusionCheckMs)
             {
                 _lastOcclusionCheck = now;
@@ -567,14 +582,19 @@ internal sealed class EngineApp : IDisposable
                         _occludedOverlays.Add(overlay);
                 }
                 _fullscreenGameActive = anyGame;
+
+                if (_overlayAtBottom && _layersVisible && _overlays.Count > 0 && _occludedOverlays.Count < _overlays.Count)
+                    _coveringWindowsCache = CollectCoveringWindows(_overlays[0].Bounds);
+                else
+                    _coveringWindowsCache = null;
+                coveringWindows = _coveringWindowsCache;
             }
             else if (!_overlayAtBottom)
             {
                 _occludedOverlays.Clear();
+                _coveringWindowsCache = null;
+                coveringWindows = null;
             }
-
-            if (_overlayAtBottom && _layersVisible && _overlays.Count > 0 && _occludedOverlays.Count < _overlays.Count)
-                coveringWindows = CollectCoveringWindows(_overlays[0].Bounds);
 
             // Determinar que playbacks tienen al menos una capa realmente visible y no tapada por otra ventana
             _activePlaybacks.Clear();
@@ -802,7 +822,7 @@ internal sealed class EngineApp : IDisposable
                 }
 
                 if (!_scene.Update(payload)) return Task.FromResult(new IpcResponse { Ok = false, Error = "capa no encontrada" });
-                _scene.Save();
+                RequestSave();
                 _syncNeeded = true; _wake.Set();
                 PushState();
                 return Task.FromResult(new IpcResponse { Ok = true });
@@ -813,7 +833,7 @@ internal sealed class EngineApp : IDisposable
                 var payload = request.Payload?.Deserialize<UpdateLayerPayload>(IpcJson.Options);
                 if (payload is null || !_scene.Remove(payload.Id))
                     return Task.FromResult(new IpcResponse { Ok = false, Error = "capa no encontrada" });
-                _scene.Save();
+                FlushSave();
                 _syncNeeded = true; _wake.Set();
                 PushState();
                 return Task.FromResult(new IpcResponse { Ok = true });
@@ -904,7 +924,7 @@ internal sealed class EngineApp : IDisposable
             layer.Playback.NextDueTicks = Environment.TickCount64;
             layer.Playback.SetPaused(false);
 
-            _scene.Save();
+            FlushSave();
             _syncNeeded = true; _wake.Set();
             PushState();
             return new IpcResponse { Ok = true, Payload = layer.ToInfo() };
@@ -917,6 +937,29 @@ internal sealed class EngineApp : IDisposable
     }
 
     private void PushState() => _pipe.Push(IpcContract.StateChanged, _scene.Info());
+
+    /// <summary>C3: pide guardar layers.json, coalescando: guarda ya si pasaron
+    /// 500 ms desde el último guardado; si no, deja el guardado pendiente para
+    /// el TickLoop, que lo vacía en cuanto pasen 500 ms.</summary>
+    private void RequestSave()
+    {
+        _savePending = true;
+        long now = Environment.TickCount64;
+        if (now - _lastSaveTicks >= 500)
+        {
+            _scene.Save();
+            _lastSaveTicks = now;
+            _savePending = false;
+        }
+    }
+
+    /// <summary>C3: guarda layers.json ya mismo (quitar capa, aplicar asset, salir).</summary>
+    private void FlushSave()
+    {
+        _scene.Save();
+        _lastSaveTicks = Environment.TickCount64;
+        _savePending = false;
+    }
 
     // ---------- Bandeja ----------
 
